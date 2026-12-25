@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Unlock Bitwarden Vaults
+Name[he]=פתיחת כספות Bitwarden
+Comment=Unlock multiple Bitwarden vaults with one master password
+Comment[he]=סיסמה אחת פותחת את הכספות שבהגדרות ואת תוספי הדפדפן
+Exec=/usr/local/bin/bitwarden-unlock-both
+Icon=bitwarden-unlock-both
+Terminal=false
+Categories=Utility;
+Actions=settings;
+
+[Desktop Action settings]
+Name=Settings
+Name[he]=הגדרות
+Exec=/usr/local/bin/bitwarden-unlock-both --settings

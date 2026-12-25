@@ -1,0 +1,15 @@
+# Settings for bitwarden-unlock-both. Changes apply on the next unlock.
+
+# Primary account whose master password you type.
+primary = "me@example.com"
+
+# Additional accounts to unlock. Each password is read from the primary vault
+# using matching username and server host. The account must be logged in to Desktop.
+also_open = ["work@example.com", "family@example.com"]
+
+# true: also enable shared unlock/lock with browser extensions. false: disable it.
+browser_extensions = true
+
+# Optional local browser CDP ports (e.g. [9222]).
+# Leave empty [] or omit to auto-detect running browsers on Linux via /proc.
+browser_ports = []
