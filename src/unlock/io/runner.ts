@@ -1,164 +1,176 @@
-/// <reference path="../../ffi.d.ts" />
-import { PipeCdpClient } from "../../cdp/index.ts";
-import type { UnlockConfig } from "../../config/index.ts";
 import {
   type BrowserPortScan,
+  type ProgressStep,
+  type UnlockConfig,
+  UnlockError,
   type UnlockRunResult,
+} from "../../contract/index.ts";
+import { buildLaunchArgv } from "../core/app-source.ts";
+import {
+  extractReadyUserCount,
+  findBitwardenMainTargetId,
   parseUnlockRawResult,
 } from "../core/evaluation.ts";
 import { resolveTargetPorts } from "../core/port-discovery.ts";
-import { JS_SET_APP_FLAG, JS_UNLOCK, SHARED_UNLOCK_FLAG } from "../core/scripts.ts";
-import { applyBrowserExtensions } from "./browsers.ts";
-import { stopBitwardenFlatpak } from "./flatpak.ts";
-import { discoverLocalBrowserPorts } from "./port-discovery.ts";
+import type {
+  BrowserDiscoveryPort,
+  BrowserSyncService,
+  DesktopAppPort,
+  UnlockCdpChannel,
+  UnlockClockPort,
+  UnlockSession,
+} from "../ports.ts";
+import {
+  JS_READY_USERS_COUNT,
+  JS_SET_APP_FLAG,
+  JS_UNLOCK,
+  SHARED_UNLOCK_FLAG,
+} from "./remote-scripts.ts";
 
-function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+export interface BitwardenSessionPorts {
+  desktopApp: DesktopAppPort;
+  browserDiscovery: BrowserDiscoveryPort;
+  browserSync: BrowserSyncService;
+  createPipeChannel: () => UnlockCdpChannel;
+  clock: UnlockClockPort;
+  extraArgs: string[];
+  onTick: () => void;
 }
 
-export type ProgressStep = "stopping" | "starting" | "attaching" | "sync-extensions" | "unlocking";
+export function createBitwardenSession(ports: BitwardenSessionPorts): UnlockSession {
+  let client: UnlockCdpChannel | null = null;
+  let syncedShareState = false;
+  let lastBrowserScans: BrowserPortScan[] = [];
 
-export class BitwardenSession {
-  private client: PipeCdpClient | null = null;
-  private syncedShareState = false;
-  private lastBrowserScans: BrowserPortScan[] = [];
-  private readonly extraArgs: string[];
-  private readonly onTick: () => void;
-
-  constructor(extraArgs: string[], onTick: () => void) {
-    this.extraArgs = extraArgs;
-    this.onTick = onTick;
-  }
-
-  hasLiveApp(): boolean {
-    return bwAppAlive() === 1;
-  }
-
-  getLastBrowserScans(): BrowserPortScan[] {
-    return this.lastBrowserScans;
-  }
-
-  async ensureStartedAndAttached(
-    config: UnlockConfig,
-    onStep: (step: ProgressStep) => void,
-  ): Promise<void> {
-    if (this.client === null || bwAppAlive() !== 1) {
-      onStep("stopping");
-      await stopBitwardenFlatpak(this.onTick);
-
-      onStep("starting");
-      const packedArgs = this.extraArgs.join("\0");
-      const pid = bwSpawnApp(packedArgs);
-      if (pid <= 0) {
-        throw new Error("failed to launch Bitwarden Flatpak");
-      }
-      this.client = new PipeCdpClient(this.onTick);
-      this.syncedShareState = false;
-
-      onStep("attaching");
-      await this.attachToMainPage(this.client);
-    }
-
-    if (!this.syncedShareState && config.browserExtensions !== undefined) {
-      onStep("sync-extensions");
-      await this.client.runFunction(
-        JS_SET_APP_FLAG,
-        [SHARED_UNLOCK_FLAG, config.browserExtensions],
-        15000,
-      );
-      const resolved = resolveTargetPorts(config.browserPorts, discoverLocalBrowserPorts());
-      this.lastBrowserScans = await applyBrowserExtensions(
-        resolved.ports,
-        config.browserExtensions,
-        this.onTick,
-      );
-      this.syncedShareState = true;
-    }
-  }
-
-  async unlockWithPassword(
-    password: string,
-    config: UnlockConfig,
-    onStep: (step: ProgressStep) => void,
-  ): Promise<UnlockRunResult> {
-    await this.ensureStartedAndAttached(config, onStep);
-    if (this.client === null) {
-      throw new Error("Bitwarden channel not connected");
-    }
-    onStep("unlocking");
-    const raw = await this.client.runFunction(
-      JS_UNLOCK,
-      [password, config.primary ?? null, config.alsoOpen ?? null],
-      90000,
-      true,
-    );
-    return parseUnlockRawResult(raw);
-  }
-
-  async detachBeforeHandOver(): Promise<void> {
-    if (this.client === null || bwAppAlive() !== 1) {
-      return;
-    }
-    const sess = this.client.getSession();
-    if (sess !== null) {
-      this.client.setSession(null);
-      try {
-        await this.client.call("Target.detachFromTarget", { sessionId: sess }, 3000);
-      } catch {
-        // Detach errors during shutdown are non-fatal
-      }
-    }
-  }
-
-  private async attachToMainPage(client: PipeCdpClient): Promise<void> {
-    const deadline = Date.now() + 40000;
-    while (Date.now() < deadline) {
-      this.onTick();
-      client.setSession(null);
-      const res = await client.call("Target.getTargets", {}, 10000);
-      const infos = Array.isArray(res["targetInfos"]) ? res["targetInfos"] : [];
-      let mainTargetId = "";
-      for (let i = 0; i < infos.length; i++) {
-        const raw = infos[i];
-        if (typeof raw !== "object" || raw === null) continue;
-        const t = raw as Record<string, unknown>;
-        const type = typeof t["type"] === "string" ? t["type"] : "";
-        const url = typeof t["url"] === "string" ? t["url"] : "";
-        const id = typeof t["targetId"] === "string" ? t["targetId"] : "";
-        if (type === "page" && url.includes("/app.asar/index.html") && id.length > 0) {
-          mainTargetId = id;
-          break;
-        }
-      }
+  const attachToMainPage = async (channel: UnlockCdpChannel): Promise<void> => {
+    const deadline = ports.clock.now() + 40000;
+    while (ports.clock.now() < deadline) {
+      ports.onTick();
+      channel.setSession(null);
+      const res = await channel.call("Target.getTargets", {}, 10000);
+      const mainTargetId = findBitwardenMainTargetId(res);
 
       if (mainTargetId.length > 0) {
-        const attach = await client.call(
+        const attach = await channel.call(
           "Target.attachToTarget",
           { targetId: mainTargetId, flatten: true },
           10000,
         );
         const sessionId = typeof attach["sessionId"] === "string" ? attach["sessionId"] : "";
         if (sessionId.length > 0) {
-          client.setSession(sessionId);
-          const ready = await client.call(
+          channel.setSession(sessionId);
+          const ready = await channel.call(
             "Runtime.evaluate",
             {
-              expression:
-                "globalThis.bitwardenAutomationDriver?.get('lock')?.listUsers().then(u=>u.length)??0",
+              expression: JS_READY_USERS_COUNT,
               awaitPromise: true,
               returnByValue: true,
             },
             10000,
           );
-          const inner = ready["result"] as Record<string, unknown> | undefined;
-          const count = inner && typeof inner["value"] === "number" ? inner["value"] : 0;
-          if (count > 0) {
+          if (extractReadyUserCount(ready) > 0) {
             return;
           }
         }
       }
-      await sleepMs(400);
+      await ports.clock.sleep(400);
     }
-    throw new Error("Bitwarden did not become ready");
-  }
+    throw new UnlockError("attach_timeout", "Bitwarden did not become ready");
+  };
+
+  const ensureStartedAndAttached = async (
+    config: UnlockConfig,
+    explicitAppPath: string | undefined,
+    onStep: (step: ProgressStep) => void,
+  ): Promise<void> => {
+    if (client === null || !ports.desktopApp.isChildAlive()) {
+      const overridePath = explicitAppPath ?? config.appPath;
+      const install = ports.desktopApp.resolveInstall(overridePath);
+      if (install === null) {
+        throw new UnlockError(
+          "app_not_found",
+          "Bitwarden Desktop installation not found (checked Flatpak, native packages, Snap, AppImage, and macOS Applications; pass --app <path> or set app_path in config.toml)",
+        );
+      }
+
+      onStep("stopping");
+      await ports.desktopApp.stop(install, ports.onTick);
+
+      onStep("starting");
+      const argv = buildLaunchArgv(install, ports.extraArgs);
+      const pid = ports.desktopApp.spawn(argv);
+      if (pid <= 0) {
+        throw new UnlockError("launch_failed", `failed to launch Bitwarden (${install.label})`);
+      }
+      client = ports.createPipeChannel();
+      syncedShareState = false;
+
+      onStep("attaching");
+      await attachToMainPage(client);
+    }
+
+    if (!syncedShareState && config.browserExtensions !== undefined) {
+      onStep("sync-extensions");
+      await client.runFunction(
+        JS_SET_APP_FLAG,
+        [SHARED_UNLOCK_FLAG, config.browserExtensions],
+        15000,
+      );
+      const resolved = resolveTargetPorts(
+        config.browserPorts,
+        ports.browserDiscovery.discoverPorts(),
+      );
+      lastBrowserScans = await ports.browserSync.apply(
+        resolved.ports,
+        config.browserExtensions,
+        ports.onTick,
+      );
+      syncedShareState = true;
+    }
+  };
+
+  return {
+    hasLiveApp(): boolean {
+      return ports.desktopApp.isChildAlive();
+    },
+
+    getLastBrowserScans(): BrowserPortScan[] {
+      return lastBrowserScans;
+    },
+
+    async unlockWithPassword(
+      password: string,
+      config: UnlockConfig,
+      explicitAppPath: string | undefined,
+      onStep: (step: ProgressStep) => void,
+    ): Promise<UnlockRunResult> {
+      await ensureStartedAndAttached(config, explicitAppPath, onStep);
+      if (client === null) {
+        throw new UnlockError("not_connected", "Bitwarden channel not connected");
+      }
+      onStep("unlocking");
+      const raw = await client.runFunction(
+        JS_UNLOCK,
+        [password, config.primary ?? null, config.alsoOpen ?? null],
+        90000,
+        true,
+      );
+      return parseUnlockRawResult(raw);
+    },
+
+    async detachBeforeHandOver(): Promise<void> {
+      if (client === null || !ports.desktopApp.isChildAlive()) {
+        return;
+      }
+      const sess = client.getSession();
+      if (sess !== null) {
+        client.setSession(null);
+        try {
+          await client.call("Target.detachFromTarget", { sessionId: sess }, 3000);
+        } catch {
+          // Detach errors during shutdown are non-fatal
+        }
+      }
+    },
+  };
 }

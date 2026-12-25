@@ -1,4 +1,4 @@
-import type { TranslationBundle } from "./types.ts";
+import type { TranslationBundle } from "../contract/index.ts";
 
 export const EN_BUNDLE: TranslationBundle = {
   locale: "en",
@@ -35,11 +35,14 @@ export const EN_BUNDLE: TranslationBundle = {
     header: "# Settings for bitwarden-unlock-both. Changes apply on the next unlock.",
     primary: "# Primary account whose master password you type.",
     alsoOpen1: "# Additional accounts to unlock. Each password is read from the primary vault",
-    alsoOpen2: "# using matching username and server host. The account must be logged in to Desktop.",
+    alsoOpen2:
+      "# using matching username and server host. The account must be logged in to Desktop.",
     browserExtensions:
       "# true: also enable shared unlock/lock with browser extensions. false: disable it.",
     browserPorts:
       "# Optional local browser CDP ports. Leave empty [] or omit to auto-detect running browsers.",
+    appPath:
+      "# Optional explicit path to the Bitwarden Desktop binary or AppImage. Leave unset to auto-detect.",
   },
   messages: {
     subtitleNoConfig:
@@ -66,7 +69,9 @@ export const EN_BUNDLE: TranslationBundle = {
       'Bitwarden is already running; clicking "Unlock Vaults" will restart it.',
     statusPending: "Waiting to unlock",
     statusOpenInExtension: (browsers: string[]): string =>
-      browsers.length > 0 ? `Unlocked in extension (${browsers.join(", ")})` : "Unlocked in extension",
+      browsers.length > 0
+        ? `Unlocked in extension (${browsers.join(", ")})`
+        : "Unlocked in extension",
     statusOpen: "Unlocked",
     statusNoItem: "No matching password found in primary vault",
     statusWrongPassword: "Stored password did not match",
@@ -75,7 +80,9 @@ export const EN_BUNDLE: TranslationBundle = {
     partialUnlockWarning: "Unlock finished with notices — check the list below.",
     unlockFailedPrefix: "Automatic unlock failed — you can unlock manually:",
     countdownSeconds: (secs: number): string =>
-      secs === 1 ? "Closing automatically in 1 second..." : `Closing automatically in ${secs} seconds...`,
+      secs === 1
+        ? "Closing automatically in 1 second..."
+        : `Closing automatically in ${secs} seconds...`,
     browserWarningMissingNative: (port: number, emails: string[]): string =>
       `Browser on port ${port} has a profile (${emails.join(", ")}) where the extension lacks nativeMessaging permission.`,
     browserWarningError: (port: number, detail: string): string =>

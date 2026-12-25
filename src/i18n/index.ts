@@ -1,8 +1,7 @@
+import type { Locale, TranslationBundle } from "../contract/index.ts";
 import { EN_BUNDLE } from "./en.ts";
 import { HE_BUNDLE } from "./he.ts";
-import type { Locale, TranslationBundle } from "./types.ts";
 
-export type { Locale, Messages, TranslationBundle, UiLabels } from "./types.ts";
 export { EN_BUNDLE } from "./en.ts";
 export { HE_BUNDLE } from "./he.ts";
 

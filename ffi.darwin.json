@@ -1,0 +1,86 @@
+{
+  "ffi_format": 7,
+  "functions": [
+    {
+      "name": "bwHarden",
+      "symbol": "bw_harden",
+      "params": [],
+      "returns": "i32"
+    },
+    {
+      "name": "bwSpawnApp",
+      "symbol": "bw_spawn_app",
+      "params": ["string"],
+      "returns": "i32"
+    },
+    {
+      "name": "bwChanSend",
+      "symbol": "bw_chan_send",
+      "params": ["bytes"],
+      "returns": "i32"
+    },
+    {
+      "name": "bwChanRecv",
+      "symbol": "bw_chan_recv",
+      "params": ["mutable-bytes"],
+      "returns": "i32"
+    },
+    {
+      "name": "bwAppAlive",
+      "symbol": "bw_app_alive",
+      "params": [],
+      "returns": "i32"
+    },
+    {
+      "name": "bwHandOver",
+      "symbol": "bw_hand_over",
+      "params": [],
+      "returns": "i32"
+    },
+    {
+      "name": "bwHoldForever",
+      "symbol": "bw_hold_forever",
+      "params": ["i32", "i32"],
+      "returns": "void"
+    },
+    {
+      "name": "bwZeroBytes",
+      "symbol": "bw_zero_bytes",
+      "params": ["mutable-bytes"],
+      "returns": "void"
+    },
+    {
+      "name": "uiInit",
+      "symbol": "ui_init",
+      "params": ["bool", "string"],
+      "returns": "i32"
+    },
+    {
+      "name": "uiPump",
+      "symbol": "ui_pump",
+      "params": ["mutable-bytes"],
+      "returns": "i32"
+    },
+    {
+      "name": "uiTakePassword",
+      "symbol": "ui_take_password",
+      "params": ["mutable-bytes"],
+      "returns": "i32"
+    },
+    {
+      "name": "uiSetState",
+      "symbol": "ui_set_state",
+      "params": ["string"],
+      "returns": "i32"
+    },
+    {
+      "name": "uiClose",
+      "symbol": "ui_close",
+      "params": [],
+      "returns": "void"
+    }
+  ],
+  "libraries": ["./build/libbw_native.a"],
+  "system_libraries": ["c++"],
+  "frameworks": ["AppKit", "Foundation"]
+}

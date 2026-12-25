@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { BrowserPortScan } from "../src/contract/index.ts";
 import {
-  type BrowserPortScan,
   collectUnlockedExtensionBrowsers,
   configuredTargetEmails,
   evaluateBrowserProblems,

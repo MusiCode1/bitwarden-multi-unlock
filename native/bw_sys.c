@@ -1,4 +1,13 @@
+#if defined(__APPLE__)
+#define __STDC_WANT_LIB_EXT1__ 1
+#include <mach-o/dyld.h>
+#include <sys/ptrace.h>
+#include <sys/types.h>
+#else
 #define _GNU_SOURCE
+#include <sys/prctl.h>
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -8,11 +17,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifdef MSG_NOSIGNAL
+#define BW_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define BW_SEND_FLAGS 0
+#endif
 
 static int g_tx_fd = -1;
 static int g_rx_fd = -1;
@@ -30,36 +44,78 @@ int32_t bw_harden(void) {
   rl.rlim_cur = 0;
   rl.rlim_max = 0;
   int r1 = setrlimit(RLIMIT_CORE, &rl);
+#if defined(__APPLE__)
+  int r2 = ptrace(PT_DENY_ATTACH, 0, 0, 0);
+#else
   int r2 = prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
   signal(SIGPIPE, SIG_IGN);
   return (r1 == 0 && r2 == 0) ? 0 : -1;
 }
 
 void bw_zero_bytes(uint8_t* ptr, size_t len) {
   if (ptr != NULL && len > 0) {
+#if defined(__APPLE__)
+    (void)memset_s(ptr, len, 0, len);
+#else
     explicit_bzero(ptr, len);
+#endif
   }
 }
 
 /*
- * Spawns `flatpak run com.bitwarden.desktop --remote-debugging-pipe ...`
- * with UNIX socketpairs placed on fd 3 (app read) and fd 4 (app write).
+ * Spawns Bitwarden Desktop (any Linux source or macOS Bitwarden.app) using
+ * a NUL-delimited argv vector (`argv[0]` is passed to `execvp`) with private
+ * UNIX socketpairs placed on fd 3 (app read) and fd 4 (app write).
+ *
  * Using socketpair instead of pipe prevents other processes from reopening
  * the control channel via /proc/<pid>/fd.
- *
- * `extra_args` is a NUL-delimited sequence of extra arguments (may be empty).
  */
-int32_t bw_spawn_app(const uint8_t* extra_args, size_t extra_len) {
+int32_t bw_spawn_app(const uint8_t* packed_argv, size_t packed_len) {
   close_if_open(&g_tx_fd);
   close_if_open(&g_rx_fd);
   g_app_pid = -1;
 
+  if (packed_argv == NULL || packed_len == 0) {
+    return -1;
+  }
+
+  /* Prepare argv before fork so the child stays strictly async-signal-safe. */
+  char* argv_copy = (char*)malloc(packed_len + 1);
+  if (argv_copy == NULL) {
+    return -1;
+  }
+  memcpy(argv_copy, packed_argv, packed_len);
+  argv_copy[packed_len] = '\0';
+
+  char* argv[80];
+  size_t argc = 0;
+  size_t pos = 0;
+  while (pos < packed_len && argc < 78) {
+    if (argv_copy[pos] == '\0') {
+      pos++;
+      continue;
+    }
+    argv[argc++] = argv_copy + pos;
+    while (pos < packed_len && argv_copy[pos] != '\0') {
+      pos++;
+    }
+  }
+  argv[argc] = NULL;
+
+  if (argc == 0 || argv[0] == NULL || argv[0][0] == '\0') {
+    free(argv_copy);
+    return -1;
+  }
+
   int to_app[2] = {-1, -1};
   int from_app[2] = {-1, -1};
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, to_app) != 0) {
+    free(argv_copy);
     return -1;
   }
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, from_app) != 0) {
+    free(argv_copy);
     close(to_app[0]);
     close(to_app[1]);
     return -1;
@@ -69,6 +125,7 @@ int32_t bw_spawn_app(const uint8_t* extra_args, size_t extra_len) {
   int child_in = fcntl(to_app[0], F_DUPFD, 50);
   int child_out = fcntl(from_app[1], F_DUPFD, 50);
   if (child_in < 0 || child_out < 0) {
+    free(argv_copy);
     if (child_in >= 0) close(child_in);
     if (child_out >= 0) close(child_out);
     close(to_app[0]);
@@ -78,46 +135,21 @@ int32_t bw_spawn_app(const uint8_t* extra_args, size_t extra_len) {
     return -1;
   }
 
-  /* Prepare argv before fork so the child stays strictly async-signal-safe. */
-  char* extra_copy = NULL;
-  char* argv[72];
-  size_t argc = 0;
-  argv[argc++] = (char*)"flatpak";
-  argv[argc++] = (char*)"run";
-  argv[argc++] = (char*)"com.bitwarden.desktop";
-  argv[argc++] = (char*)"--remote-debugging-pipe";
-
-  if (extra_args != NULL && extra_len > 0) {
-    extra_copy = (char*)malloc(extra_len + 1);
-    if (extra_copy == NULL) {
-      close(child_in);
-      close(child_out);
-      close(to_app[0]);
-      close(to_app[1]);
-      close(from_app[0]);
-      close(from_app[1]);
-      return -1;
-    }
-    memcpy(extra_copy, extra_args, extra_len);
-    extra_copy[extra_len] = '\0';
-
-    size_t pos = 0;
-    while (pos < extra_len && argc < 70) {
-      if (extra_copy[pos] == '\0') {
-        pos++;
-        continue;
-      }
-      argv[argc++] = extra_copy + pos;
-      while (pos < extra_len && extra_copy[pos] != '\0') {
-        pos++;
-      }
+#if defined(__APPLE__)
+  int max_fd = 4096;
+  struct rlimit nofile;
+  if (getrlimit(RLIMIT_NOFILE, &nofile) == 0 && nofile.rlim_cur != RLIM_INFINITY) {
+    if (nofile.rlim_cur > 5 && nofile.rlim_cur <= 65536) {
+      max_fd = (int)nofile.rlim_cur;
+    } else if (nofile.rlim_cur > 65536) {
+      max_fd = 65536;
     }
   }
-  argv[argc] = NULL;
+#endif
 
   pid_t pid = fork();
   if (pid < 0) {
-    free(extra_copy);
+    free(argv_copy);
     close(child_in);
     close(child_out);
     close(to_app[0]);
@@ -138,12 +170,18 @@ int32_t bw_spawn_app(const uint8_t* extra_args, size_t extra_len) {
     if (dup2(child_in, 3) < 0 || dup2(child_out, 4) < 0) {
       _exit(126);
     }
+#if defined(__APPLE__)
+    for (int fd = 5; fd < max_fd; fd++) {
+      close(fd);
+    }
+#else
     close_range(5, ~0U, 0);
-    execvp("flatpak", argv);
+#endif
+    execvp(argv[0], argv);
     _exit(127);
   }
 
-  free(extra_copy);
+  free(argv_copy);
   close(child_in);
   close(child_out);
   close(to_app[0]);
@@ -155,6 +193,11 @@ int32_t bw_spawn_app(const uint8_t* extra_args, size_t extra_len) {
 
   fcntl(g_tx_fd, F_SETFD, FD_CLOEXEC);
   fcntl(g_rx_fd, F_SETFD, FD_CLOEXEC);
+
+#if defined(__APPLE__)
+  int one = 1;
+  (void)setsockopt(g_tx_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
 
   int flags = fcntl(g_rx_fd, F_GETFL, 0);
   if (flags >= 0) {
@@ -170,7 +213,7 @@ int32_t bw_chan_send(const uint8_t* data, size_t len) {
   }
   size_t sent = 0;
   while (sent < len) {
-    ssize_t n = send(g_tx_fd, data + sent, len - sent, MSG_NOSIGNAL);
+    ssize_t n = send(g_tx_fd, data + sent, len - sent, BW_SEND_FLAGS);
     if (n < 0) {
       if (errno == EINTR) continue;
       return -1;
@@ -180,7 +223,7 @@ int32_t bw_chan_send(const uint8_t* data, size_t len) {
   }
   uint8_t nul = 0;
   while (1) {
-    ssize_t n = send(g_tx_fd, &nul, 1, MSG_NOSIGNAL);
+    ssize_t n = send(g_tx_fd, &nul, 1, BW_SEND_FLAGS);
     if (n == 1) break;
     if (n < 0 && errno == EINTR) continue;
     return -1;
@@ -235,11 +278,18 @@ int32_t bw_hand_over(void) {
     return -1;
   }
   char exe_path[PATH_MAX];
+#if defined(__APPLE__)
+  uint32_t exe_size = (uint32_t)sizeof(exe_path);
+  if (_NSGetExecutablePath(exe_path, &exe_size) != 0) {
+    return -1;
+  }
+#else
   ssize_t n = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
   if (n <= 0) {
     return -1;
   }
   exe_path[n] = '\0';
+#endif
 
   /* Allow the holder image to inherit both ends of the control channel. */
   fcntl(g_rx_fd, F_SETFD, 0);

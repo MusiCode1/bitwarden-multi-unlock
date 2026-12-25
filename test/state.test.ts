@@ -1,20 +1,33 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { EN_BUNDLE, HE_BUNDLE, detectLocale } from "../src/i18n/index.ts";
+import { detectLocale, EN_BUNDLE, HE_BUNDLE } from "../src/i18n/index.ts";
 import { buildIdleBanner, buildIdleRows, parseCliArgs } from "../src/ui/core/state.ts";
 
 test("parseCliArgs handles scriptc and node argv layouts without leaking exe path", () => {
   assert.deepEqual(parseCliArgs(["scriptc", "/usr/local/bin/bitwarden-unlock-both"]), {
     mode: "normal",
+    configPath: undefined,
+    appPath: undefined,
+    lang: undefined,
     holdRxFd: -1,
     holdTxFd: -1,
     appArgs: [],
   });
 
   assert.deepEqual(
-    parseCliArgs(["scriptc", "/usr/local/bin/bitwarden-unlock-both", "--settings", "--lang", "en"]),
+    parseCliArgs([
+      "scriptc",
+      "/usr/local/bin/bitwarden-unlock-both",
+      "--settings",
+      "--lang",
+      "en",
+      "--app",
+      "/opt/Bitwarden/bitwarden",
+    ]),
     {
       mode: "settings",
+      configPath: undefined,
+      appPath: "/opt/Bitwarden/bitwarden",
       lang: "en",
       holdRxFd: -1,
       holdTxFd: -1,
@@ -23,25 +36,34 @@ test("parseCliArgs handles scriptc and node argv layouts without leaking exe pat
   );
 
   assert.deepEqual(
-    parseCliArgs(["node", "src/main.ts", "--config", "/tmp/c.toml", "--", "--ozone-platform=wayland"]),
+    parseCliArgs([
+      "node",
+      "src/main.ts",
+      "--config",
+      "/tmp/c.toml",
+      "--",
+      "--ozone-platform=wayland",
+    ]),
     {
       mode: "normal",
       configPath: "/tmp/c.toml",
+      appPath: undefined,
+      lang: undefined,
       holdRxFd: -1,
       holdTxFd: -1,
       appArgs: ["--ozone-platform=wayland"],
     },
   );
 
-  assert.deepEqual(
-    parseCliArgs(["scriptc", "bitwarden-unlock-holder", "--hold", "7", "6"]),
-    {
-      mode: "hold",
-      holdRxFd: 7,
-      holdTxFd: 6,
-      appArgs: [],
-    },
-  );
+  assert.deepEqual(parseCliArgs(["scriptc", "bitwarden-unlock-holder", "--hold", "7", "6"]), {
+    mode: "hold",
+    configPath: undefined,
+    appPath: undefined,
+    lang: undefined,
+    holdRxFd: 7,
+    holdTxFd: 6,
+    appArgs: [],
+  });
 });
 
 test("detectLocale selects Hebrew for he_* env or explicit flag and defaults to English", () => {

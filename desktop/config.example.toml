@@ -11,5 +11,9 @@ also_open = ["work@example.com", "family@example.com"]
 browser_extensions = true
 
 # Optional local browser CDP ports (e.g. [9222]).
-# Leave empty [] or omit to auto-detect running browsers on Linux via /proc.
+# Leave empty [] or omit to auto-detect running Chromium-based browsers.
 browser_ports = []
+
+# Optional explicit path to the Bitwarden Desktop executable or AppImage.
+# Leave commented out to auto-detect (Linux: native packages, Flatpak, Snap, AppImage; macOS: Bitwarden.app).
+# app_path = "/opt/Bitwarden/bitwarden"

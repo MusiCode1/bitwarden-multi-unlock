@@ -1,36 +1,17 @@
-import type { UnlockConfig } from "../../config/core/toml.ts";
+import {
+  type AccountUnlockEntry,
+  type BrowserPortScan,
+  type BrowserProblem,
+  type BrowserProfileState,
+  type UnlockConfig,
+  UnlockError,
+  type UnlockRunResult,
+} from "../../contract/index.ts";
 
-export type AccountUnlockStatus = "open" | "no-item" | "wrong-password" | "logged-out";
-
-export interface AccountUnlockEntry {
-  email: string;
-  status: AccountUnlockStatus;
-}
-
-export type UnlockRunResult =
-  | { kind: "no-primary" }
-  | { kind: "primary-failed" }
-  | { kind: "accounts"; accounts: AccountUnlockEntry[] };
-
-export interface BrowserProfileState {
-  port: number;
-  browserName: string;
-  emails: string[];
-  unlockedEmails: string[];
-  nativeAllowed: boolean;
-}
-
-export interface BrowserPortScan {
-  port: number;
-  running: boolean;
-  browserName: string;
-  profiles: BrowserProfileState[];
-  error?: string;
-}
-
-export type BrowserProblem =
-  | { kind: "missing-native"; port: number; matchingEmails: string[] }
-  | { kind: "error"; port: number; detail: string };
+export const BITWARDEN_EXTENSION_IDS: readonly string[] = [
+  "nngceckbapebfimnlniiiahkandclblb",
+  "jbkfoedolllekgbhcbcoahefnbanhhlh",
+];
 
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
@@ -82,7 +63,7 @@ export function evaluateBrowserProblems(
 
   for (let i = 0; i < scans.length; i++) {
     const scan = scans[i];
-    if (!scan || !scan.running) continue;
+    if (!scan?.running) continue;
     if (scan.error !== undefined) {
       problems.push({ kind: "error", port: scan.port, detail: scan.error });
       continue;
@@ -122,7 +103,7 @@ export function evaluateBrowserProblems(
 
 export function parseUnlockRawResult(raw: unknown): UnlockRunResult {
   if (typeof raw !== "object" || raw === null) {
-    throw new Error("unexpected unlock result");
+    throw new UnlockError("unexpected_result", "unexpected unlock result");
   }
   const obj = raw as Record<string, unknown>;
   if (obj["error"] === "no-primary") {
@@ -133,7 +114,7 @@ export function parseUnlockRawResult(raw: unknown): UnlockRunResult {
   }
   const rawAccounts = obj["accounts"];
   if (!Array.isArray(rawAccounts)) {
-    throw new Error("missing accounts in unlock result");
+    throw new UnlockError("unexpected_result", "missing accounts in unlock result");
   }
   const accounts: AccountUnlockEntry[] = [];
   for (let i = 0; i < rawAccounts.length; i++) {
@@ -154,11 +135,93 @@ export function parseUnlockRawResult(raw: unknown): UnlockRunResult {
   return { kind: "accounts", accounts };
 }
 
+export function parseExtensionReply(
+  port: number,
+  browserName: string,
+  val: unknown,
+): BrowserProfileState {
+  const emails: string[] = [];
+  const unlockedEmails: string[] = [];
+  let nativeAllowed = false;
+  if (typeof val === "object" && val !== null) {
+    const obj = val as Record<string, unknown>;
+    if (Array.isArray(obj["emails"])) {
+      for (let i = 0; i < obj["emails"].length; i++) {
+        const e = obj["emails"][i];
+        if (typeof e === "string" && e.length > 0) {
+          emails.push(e);
+        }
+      }
+    }
+    if (Array.isArray(obj["unlockedEmails"])) {
+      for (let i = 0; i < obj["unlockedEmails"].length; i++) {
+        const e = obj["unlockedEmails"][i];
+        if (typeof e === "string" && e.length > 0) {
+          unlockedEmails.push(e);
+        }
+      }
+    }
+    nativeAllowed = obj["native"] === true;
+  }
+  return { port, browserName, emails, unlockedEmails, nativeAllowed };
+}
+
+export function isBitwardenExtensionServiceWorker(type: string, url: string): boolean {
+  if (type !== "service_worker") {
+    return false;
+  }
+  for (let i = 0; i < BITWARDEN_EXTENSION_IDS.length; i++) {
+    const id = BITWARDEN_EXTENSION_IDS[i];
+    if (id && url.startsWith(`chrome-extension://${id}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function extractExtensionTargetIds(targetsRes: Record<string, unknown>): string[] {
+  const infos = Array.isArray(targetsRes["targetInfos"]) ? targetsRes["targetInfos"] : [];
+  const ids: string[] = [];
+  for (let i = 0; i < infos.length; i++) {
+    const rawTarget = infos[i];
+    if (typeof rawTarget !== "object" || rawTarget === null) continue;
+    const target = rawTarget as Record<string, unknown>;
+    const type = typeof target["type"] === "string" ? target["type"] : "";
+    const url = typeof target["url"] === "string" ? target["url"] : "";
+    const targetId = typeof target["targetId"] === "string" ? target["targetId"] : "";
+    if (isBitwardenExtensionServiceWorker(type, url) && targetId.length > 0) {
+      ids.push(targetId);
+    }
+  }
+  return ids;
+}
+
+export function findBitwardenMainTargetId(targetsRes: Record<string, unknown>): string {
+  const infos = Array.isArray(targetsRes["targetInfos"]) ? targetsRes["targetInfos"] : [];
+  for (let i = 0; i < infos.length; i++) {
+    const raw = infos[i];
+    if (typeof raw !== "object" || raw === null) continue;
+    const t = raw as Record<string, unknown>;
+    const type = typeof t["type"] === "string" ? t["type"] : "";
+    const url = typeof t["url"] === "string" ? t["url"] : "";
+    const id = typeof t["targetId"] === "string" ? t["targetId"] : "";
+    if (type === "page" && url.includes("/app.asar/index.html") && id.length > 0) {
+      return id;
+    }
+  }
+  return "";
+}
+
+export function extractReadyUserCount(evalRes: Record<string, unknown>): number {
+  const inner = evalRes["result"] as Record<string, unknown> | undefined;
+  return inner && typeof inner["value"] === "number" ? inner["value"] : 0;
+}
+
 export function collectUnlockedExtensionBrowsers(scans: BrowserPortScan[]): Map<string, string[]> {
   const map = new Map<string, string[]>();
   for (let i = 0; i < scans.length; i++) {
     const scan = scans[i];
-    if (!scan || !scan.running || scan.error !== undefined) continue;
+    if (!scan?.running || scan.error !== undefined) continue;
     for (let j = 0; j < scan.profiles.length; j++) {
       const prof = scan.profiles[j];
       if (!prof) continue;
@@ -180,13 +243,16 @@ export function collectUnlockedExtensionBrowsers(scans: BrowserPortScan[]): Map<
   return map;
 }
 
-export function shouldAutoClose(accounts: AccountUnlockEntry[], problems: BrowserProblem[]): boolean {
+export function shouldAutoClose(
+  accounts: AccountUnlockEntry[],
+  problems: BrowserProblem[],
+): boolean {
   if (problems.length > 0 || accounts.length === 0) {
     return false;
   }
   for (let i = 0; i < accounts.length; i++) {
     const acc = accounts[i];
-    if (!acc || acc.status !== "open") {
+    if (acc?.status !== "open") {
       return false;
     }
   }

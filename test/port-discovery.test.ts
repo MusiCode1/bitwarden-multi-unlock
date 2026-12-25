@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   extractDebugPortsFromCmdline,
   parseDevToolsActivePort,
+  parsePsUidCommandLines,
   resolveTargetPorts,
 } from "../src/unlock/core/port-discovery.ts";
 
@@ -60,4 +61,25 @@ test("resolveTargetPorts prefers explicit config ports and falls back to discove
     ports: [9223],
     autoDetected: true,
   });
+});
+
+test("extractDebugPortsFromCmdline preserves macOS user-data-dir paths containing spaces", () => {
+  const macCmd =
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/alice/Library/Application Support/Google/Chrome --remote-debugging-port=0 --flag";
+  assert.deepEqual(extractDebugPortsFromCmdline(macCmd), {
+    ports: [],
+    userDataDir: "/Users/alice/Library/Application Support/Google/Chrome",
+    dynamicPort: true,
+  });
+});
+
+test("parsePsUidCommandLines filters by UID and remote-debugging-port", () => {
+  const ps = [
+    "  501 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --remote-debugging-port=9222",
+    "  502 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --remote-debugging-port=9333",
+    "  501 /usr/bin/zsh",
+  ].join("\n");
+  assert.deepEqual(parsePsUidCommandLines(ps, 501), [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --remote-debugging-port=9222",
+  ]);
 });

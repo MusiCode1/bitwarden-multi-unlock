@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+echo "[pre-commit] Running Biome lint & format check..."
+npm run --silent lint
+
+echo "[pre-commit] Running TypeScript typecheck..."
+npm run --silent typecheck
+
+echo "[pre-commit] Running dependency-cruiser architecture boundary check..."
+npm run --silent arch
+
+echo "[pre-commit] Running unit, orchestration, purity, and i18n tests..."
+npm run --silent test
+
+if command -v shellcheck >/dev/null 2>&1; then
+  echo "[pre-commit] Running shellcheck..."
+  shellcheck build.sh .githooks/pre-commit
+fi

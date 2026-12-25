@@ -11,6 +11,11 @@ export interface CdpReply {
   error?: Record<string, unknown>;
 }
 
+export interface BrowserVersionInfo {
+  browserName: string;
+  wsUrl: string;
+}
+
 /**
  * Splits a stream of NUL-delimited byte chunks (Chromium `--remote-debugging-pipe`
  * wire format) into complete UTF-8 frames plus the remaining incomplete tail.
@@ -69,4 +74,61 @@ export function parseCdpReply(rawText: string): CdpReply | null {
   } catch {
     return null;
   }
+}
+
+export function parseBrowserVersionJson(rawText: string): BrowserVersionInfo | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const wsUrl = typeof obj["webSocketDebuggerUrl"] === "string" ? obj["webSocketDebuggerUrl"] : "";
+  if (wsUrl.length === 0) {
+    return null;
+  }
+  const browserRaw = typeof obj["Browser"] === "string" ? obj["Browser"] : "Browser";
+  const browserName = browserRaw.startsWith("Edg/")
+    ? "Edge"
+    : browserRaw.startsWith("Chrome/")
+      ? "Chrome"
+      : (browserRaw.split("/")[0] ?? "Browser");
+  return { browserName, wsUrl };
+}
+
+export function extractEvalObjectId(evalRes: Record<string, unknown>): string {
+  const inner = evalRes["result"] as Record<string, unknown> | undefined;
+  return inner && typeof inner["objectId"] === "string" ? inner["objectId"] : "";
+}
+
+export function buildCallFunctionParams(
+  objectId: string,
+  fnDeclaration: string,
+  args: unknown[],
+): Record<string, unknown> {
+  const argList: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < args.length; i++) {
+    argList.push({ value: args[i] });
+  }
+  return {
+    objectId,
+    functionDeclaration: fnDeclaration,
+    awaitPromise: true,
+    returnByValue: true,
+    arguments: argList,
+  };
+}
+
+export function extractCallFunctionValue(
+  reply: Record<string, unknown>,
+): { ok: true; value: unknown } | { ok: false } {
+  if (reply["exceptionDetails"] !== undefined) {
+    return { ok: false };
+  }
+  const inner = reply["result"] as Record<string, unknown> | undefined;
+  return { ok: true, value: inner ? inner["value"] : undefined };
 }

@@ -1,39 +1,4 @@
-export interface UnlockConfig {
-  primary?: string;
-  alsoOpen?: string[];
-  browserExtensions?: boolean;
-  browserPorts?: number[];
-}
-
-export type ConfigErrorCode =
-  | "syntax"
-  | "unknown_key"
-  | "invalid_value"
-  | "invalid_list_value"
-  | "invalid_port";
-
-export class ConfigParseError extends Error {
-  readonly code: ConfigErrorCode;
-  readonly detail: string;
-  readonly lineNumber: number;
-
-  constructor(code: ConfigErrorCode, detail: string, lineNumber: number) {
-    super(`${code}:${detail}:${lineNumber}`);
-    this.name = "ConfigParseError";
-    this.code = code;
-    this.detail = detail;
-    this.lineNumber = lineNumber;
-  }
-}
-
-export interface TomlCommentSet {
-  header: string;
-  primary: string;
-  alsoOpen1: string;
-  alsoOpen2: string;
-  browserExtensions: string;
-  browserPorts: string;
-}
+import { ConfigParseError, type TomlCommentSet, type UnlockConfig } from "../../contract/index.ts";
 
 function stripInlineComment(line: string): string {
   let inQuotes = false;
@@ -48,12 +13,10 @@ function stripInlineComment(line: string): string {
       } else if (ch === '"') {
         inQuotes = false;
       }
-    } else {
-      if (ch === '"') {
-        inQuotes = true;
-      } else if (ch === "#") {
-        return line.slice(0, i);
-      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === "#") {
+      return line.slice(0, i);
     }
   }
   return line;
@@ -107,16 +70,14 @@ function splitArrayItems(inner: string, lineNumber: number): string[] {
       } else if (ch === '"') {
         inQuotes = false;
       }
+    } else if (ch === '"') {
+      inQuotes = true;
+      current += ch;
+    } else if (ch === ",") {
+      items.push(current.trim());
+      current = "";
     } else {
-      if (ch === '"') {
-        inQuotes = true;
-        current += ch;
-      } else if (ch === ",") {
-        items.push(current.trim());
-        current = "";
-      } else {
-        current += ch;
-      }
+      current += ch;
     }
   }
   if (inQuotes) {
@@ -169,13 +130,25 @@ function countUnquotedBrackets(s: string): number {
       if (escaped) escaped = false;
       else if (ch === "\\") escaped = true;
       else if (ch === '"') inQuotes = false;
-    } else {
-      if (ch === '"') inQuotes = true;
-      else if (ch === "[") balance++;
-      else if (ch === "]") balance--;
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === "[") {
+      balance++;
+    } else if (ch === "]") {
+      balance--;
     }
   }
   return balance;
+}
+
+export function emptyUnlockConfig(): UnlockConfig {
+  return {
+    primary: undefined,
+    alsoOpen: undefined,
+    browserExtensions: undefined,
+    browserPorts: undefined,
+    appPath: undefined,
+  };
 }
 
 export function parseConfigToml(content: string): UnlockConfig {
@@ -183,6 +156,7 @@ export function parseConfigToml(content: string): UnlockConfig {
   let alsoOpen: string[] | undefined;
   let browserExtensions: boolean | undefined;
   let browserPorts: number[] | undefined;
+  let appPath: string | undefined;
   const seenKeys = new Set<string>();
   const lines = content.split(/\r?\n/);
 
@@ -208,7 +182,7 @@ export function parseConfigToml(content: string): UnlockConfig {
         const nextStripped = stripInlineComment(lines[i] ?? "").trim();
         i++;
         if (nextStripped.length > 0) {
-          valueStr += " " + nextStripped;
+          valueStr += ` ${nextStripped}`;
           balance = countUnquotedBrackets(valueStr);
         }
       }
@@ -267,18 +241,24 @@ export function parseConfigToml(content: string): UnlockConfig {
         ports.push(num);
       }
       browserPorts = ports;
+    } else if (key === "app_path") {
+      if (!valueStr.startsWith('"')) {
+        throw new ConfigParseError("invalid_value", key, startLine);
+      }
+      const parsed = parseQuotedString(valueStr, startLine).trim();
+      appPath = parsed.length > 0 ? parsed : undefined;
     } else {
       throw new ConfigParseError("unknown_key", key, startLine);
     }
   }
 
-  const result: UnlockConfig = {
+  return {
     primary,
     alsoOpen,
     browserExtensions,
     browserPorts,
+    appPath,
   };
-  return result;
 }
 
 function escapeTomlString(value: string): string {
@@ -292,7 +272,7 @@ function escapeTomlString(value: string): string {
     else if (ch === "\t") out += "\\t";
     else out += ch;
   }
-  return out + '"';
+  return `${out}"`;
 }
 
 export function serializeConfigToml(config: UnlockConfig, comments: TomlCommentSet): string {
@@ -327,10 +307,18 @@ export function serializeConfigToml(config: UnlockConfig, comments: TomlCommentS
     lines.push("");
   }
 
+  if (config.appPath !== undefined && config.appPath.trim().length > 0) {
+    lines.push(comments.appPath);
+    lines.push(`app_path = ${escapeTomlString(config.appPath.trim())}`);
+    lines.push("");
+  }
+
   return lines.join("\n");
 }
 
-export function parsePortsInput(raw: string): { ok: true; ports: number[] } | { ok: false; badToken: string } {
+export function parsePortsInput(
+  raw: string,
+): { ok: true; ports: number[] } | { ok: false; badToken: string } {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
     return { ok: true, ports: [] };

@@ -1,67 +1,86 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
-import { type DiscoveredAccount, parseBitwardenAccountsJson } from "../core/bitwarden-data.ts";
+import { dirname } from "node:path";
+import type { DiscoveredAccount, TomlCommentSet, UnlockConfig } from "../../contract/index.ts";
+import { parseBitwardenAccountsJson } from "../core/bitwarden-data.ts";
 import {
-  type TomlCommentSet,
-  type UnlockConfig,
-  parseConfigToml,
-  serializeConfigToml,
-} from "../core/toml.ts";
+  candidateBitwardenDataPaths,
+  defaultConfigPathFor,
+  formatDisplayPathWithHome,
+} from "../core/paths.ts";
+import { emptyUnlockConfig, parseConfigToml, serializeConfigToml } from "../core/toml.ts";
+import type { ConfigFsPort, ConfigStore } from "../ports.ts";
 
-export function defaultConfigPath(): string {
-  return join(homedir(), ".config", "bitwarden-unlock-both", "config.toml");
+export function createNodeConfigFsPort(): ConfigFsPort {
+  return {
+    platform: process.platform,
+    homeDir: homedir(),
+    xdgConfigHome: process.env["XDG_CONFIG_HOME"],
+    pid: process.pid,
+    exists: (path: string): boolean => existsSync(path),
+    readUtf8: (path: string): string => readFileSync(path, "utf8"),
+    mkdirPrivate: (dirPath: string): void => {
+      mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    },
+    writePrivateAtomic: (targetPath: string, tmpPath: string, content: string): void => {
+      writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
+      chmodSync(tmpPath, 0o600);
+      renameSync(tmpPath, targetPath);
+    },
+    dirname: (path: string): string => dirname(path),
+  };
 }
 
-export function formatDisplayPath(path: string): string {
-  const home = homedir();
-  if (path === home) return "~";
-  if (path.startsWith(`${home}/`)) {
-    return `~${path.slice(home.length)}`;
-  }
-  return path;
-}
+export function createConfigStore(fs: ConfigFsPort): ConfigStore {
+  return {
+    defaultConfigPath(): string {
+      return defaultConfigPathFor(fs.platform, fs.homeDir, fs.xdgConfigHome);
+    },
 
-export function defaultBitwardenDataPath(): string {
-  return join(homedir(), ".var", "app", "com.bitwarden.desktop", "config", "Bitwarden", "data.json");
-}
+    formatDisplayPath(path: string): string {
+      return formatDisplayPathWithHome(path, fs.homeDir);
+    },
 
-export function loadConfigFile(path: string): UnlockConfig {
-  if (!existsSync(path)) {
-    return {
-      primary: undefined,
-      alsoOpen: undefined,
-      browserExtensions: undefined,
-      browserPorts: undefined,
-    };
-  }
-  const raw = readFileSync(path, "utf8");
-  return parseConfigToml(raw);
-}
+    loadConfig(path: string): UnlockConfig {
+      if (!fs.exists(path)) {
+        return emptyUnlockConfig();
+      }
+      return parseConfigToml(fs.readUtf8(path));
+    },
 
-export function saveConfigFile(
-  path: string,
-  config: UnlockConfig,
-  comments: TomlCommentSet,
-): void {
-  const dir = dirname(path);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const content = serializeConfigToml(config, comments);
-  const tmpPath = `${path}.tmp.${process.pid}`;
-  writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
-  chmodSync(tmpPath, 0o600);
-  renameSync(tmpPath, path);
-}
+    saveConfig(path: string, config: UnlockConfig, comments: TomlCommentSet): void {
+      fs.mkdirPrivate(fs.dirname(path));
+      const content = serializeConfigToml(config, comments);
+      const tmpPath = `${path}.tmp.${fs.pid}`;
+      fs.writePrivateAtomic(path, tmpPath, content);
+    },
 
-export function readDiscoveredBitwardenAccounts(dataPath?: string): DiscoveredAccount[] {
-  const target = dataPath ?? defaultBitwardenDataPath();
-  if (!existsSync(target)) {
-    return [];
-  }
-  try {
-    const raw = readFileSync(target, "utf8");
-    return parseBitwardenAccountsJson(raw);
-  } catch {
-    return [];
-  }
+    readDiscoveredAccounts(preferredDataPath?: string): DiscoveredAccount[] {
+      const candidates: string[] = [];
+      if (preferredDataPath !== undefined && preferredDataPath.length > 0) {
+        candidates.push(preferredDataPath);
+      }
+      const defaults = candidateBitwardenDataPaths(fs.platform, fs.homeDir, fs.xdgConfigHome);
+      for (let i = 0; i < defaults.length; i++) {
+        const p = defaults[i];
+        if (p !== undefined && !candidates.includes(p)) {
+          candidates.push(p);
+        }
+      }
+
+      for (let i = 0; i < candidates.length; i++) {
+        const target = candidates[i];
+        if (!target || !fs.exists(target)) continue;
+        try {
+          const accounts = parseBitwardenAccountsJson(fs.readUtf8(target));
+          if (accounts.length > 0) {
+            return accounts;
+          }
+        } catch {
+          // Try next Bitwarden installation source
+        }
+      }
+      return [];
+    },
+  };
 }

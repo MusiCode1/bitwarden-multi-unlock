@@ -1,14 +1,19 @@
-import { buildCdpRequestJson, parseCdpReply } from "../core/framing.ts";
-
-export interface BrowserVersionInfo {
-  browserName: string;
-  wsUrl: string;
-}
+import { CdpError } from "../../contract/index.ts";
+import {
+  type BrowserVersionInfo,
+  buildCallFunctionParams,
+  buildCdpRequestJson,
+  extractCallFunctionValue,
+  extractEvalObjectId,
+  parseBrowserVersionJson,
+  parseCdpReply,
+} from "../core/framing.ts";
+import type { CdpSessionClient, HttpTextPort } from "../ports.ts";
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(new Error(`${label}: timeout`));
+      reject(new CdpError("timeout", `${label}: timeout`));
     }, ms);
     promise.then(
       (val) => {
@@ -23,36 +28,32 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
-export async function fetchBrowserVersion(port: number, timeoutMs = 2500): Promise<BrowserVersionInfo | null> {
-  try {
-    const resp = await withTimeout(
-      fetch(`http://127.0.0.1:${port}/json/version`),
-      timeoutMs,
-      `port ${port} version`,
-    );
-    if (!resp.ok) {
-      return null;
-    }
-    const text = await withTimeout(resp.text(), timeoutMs, `port ${port} body`);
-    const parsed: unknown = JSON.parse(text);
-    if (typeof parsed !== "object" || parsed === null) {
-      return null;
-    }
-    const obj = parsed as Record<string, unknown>;
-    const wsUrl = typeof obj["webSocketDebuggerUrl"] === "string" ? obj["webSocketDebuggerUrl"] : "";
-    const browserRaw = typeof obj["Browser"] === "string" ? obj["Browser"] : `Browser`;
-    if (wsUrl.length === 0) {
-      return null;
-    }
-    const browserName = browserRaw.startsWith("Edg/")
-      ? "Edge"
-      : browserRaw.startsWith("Chrome/")
-        ? "Chrome"
-        : browserRaw.split("/")[0] ?? "Browser";
-    return { browserName, wsUrl };
-  } catch {
+export function createFetchHttpTextPort(): HttpTextPort {
+  return {
+    async getText(url: string, timeoutMs: number): Promise<string | null> {
+      try {
+        const resp = await withTimeout(fetch(url), timeoutMs, "http get");
+        if (!resp.ok) {
+          return null;
+        }
+        return await withTimeout(resp.text(), timeoutMs, "http body");
+      } catch {
+        return null;
+      }
+    },
+  };
+}
+
+export async function fetchBrowserVersion(
+  port: number,
+  http: HttpTextPort,
+  timeoutMs = 2500,
+): Promise<BrowserVersionInfo | null> {
+  const text = await http.getText(`http://127.0.0.1:${port}/json/version`, timeoutMs);
+  if (text === null) {
     return null;
   }
+  return parseBrowserVersionJson(text);
 }
 
 interface PendingCall {
@@ -62,147 +63,140 @@ interface PendingCall {
   method: string;
 }
 
-export class WsCdpClient {
-  private readonly ws: WebSocket;
-  private nextId = 0;
-  private sessionId: string | null = null;
-  private readonly pending = new Map<number, PendingCall>();
-  private closed = false;
-
-  private constructor(ws: WebSocket) {
-    this.ws = ws;
-    this.ws.onmessage = (ev: MessageEvent) => {
-      const raw: unknown = ev.data;
-      const data = typeof raw === "string" ? raw : String(raw);
-      const reply = parseCdpReply(data);
-      if (reply === null || reply.id === undefined) {
-        return;
+export function connectWsCdpClient(wsUrl: string, timeoutMs = 3000): Promise<CdpSessionClient> {
+  return new Promise<CdpSessionClient>((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        ws.close();
+      } catch {
+        // ignore
       }
-      const entry = this.pending.get(reply.id);
-      if (!entry) return;
-      this.pending.delete(reply.id);
-      clearTimeout(entry.timer);
-      if (reply.error !== undefined) {
-        entry.reject(new Error(`${entry.method} failed`));
-      } else {
-        entry.resolve(reply.result ?? {});
-      }
-    };
-    this.ws.onclose = () => {
-      this.failAll(new Error("browser closed the connection"));
-    };
-    this.ws.onerror = () => {
-      this.failAll(new Error("browser websocket error"));
-    };
-  }
+      reject(new CdpError("timeout", "browser websocket connect timeout"));
+    }, timeoutMs);
 
-  static connect(wsUrl: string, timeoutMs = 3000): Promise<WsCdpClient> {
-    return new Promise<WsCdpClient>((resolve, reject) => {
-      const ws = new WebSocket(wsUrl);
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-        reject(new Error("browser websocket connect timeout"));
-      }, timeoutMs);
+    ws.onopen = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(wrapWebSocketClient(ws));
+    };
+    ws.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new CdpError("ws_refused", "browser websocket refused"));
+    };
+  });
+}
 
-      ws.onopen = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(new WsCdpClient(ws));
-      };
-      ws.onerror = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(new Error("browser websocket refused"));
-      };
-    });
-  }
+function wrapWebSocketClient(ws: WebSocket): CdpSessionClient {
+  let nextId = 0;
+  let sessionId: string | null = null;
+  let closed = false;
+  const pending = new Map<number, PendingCall>();
 
-  private failAll(err: Error): void {
-    this.closed = true;
-    this.pending.forEach((entry) => {
+  const failAll = (err: Error): void => {
+    closed = true;
+    pending.forEach((entry) => {
       clearTimeout(entry.timer);
       entry.reject(err);
     });
-    this.pending.clear();
-  }
+    pending.clear();
+  };
 
-  setSession(sessionId: string | null): void {
-    this.sessionId = sessionId;
-  }
+  ws.onmessage = (ev: MessageEvent) => {
+    const raw: unknown = ev.data;
+    const data = typeof raw === "string" ? raw : String(raw);
+    const reply = parseCdpReply(data);
+    if (reply === null || reply.id === undefined) {
+      return;
+    }
+    const entry = pending.get(reply.id);
+    if (!entry) return;
+    pending.delete(reply.id);
+    clearTimeout(entry.timer);
+    if (reply.error !== undefined) {
+      entry.reject(new CdpError("rpc_failed", `${entry.method} failed`));
+    } else {
+      entry.resolve(reply.result ?? {});
+    }
+  };
+  ws.onclose = () => {
+    failAll(new CdpError("ws_closed", "browser closed the connection"));
+  };
+  ws.onerror = () => {
+    failAll(new CdpError("ws_error", "browser websocket error"));
+  };
 
-  call(
+  const call = (
     method: string,
     params: Record<string, unknown> = {},
     timeoutMs = 10000,
-  ): Promise<Record<string, unknown>> {
-    if (this.closed) {
-      return Promise.reject(new Error("browser connection closed"));
+  ): Promise<Record<string, unknown>> => {
+    if (closed) {
+      return Promise.reject(new CdpError("ws_closed", "browser connection closed"));
     }
-    this.nextId += 1;
-    const id = this.nextId;
-    const payload = buildCdpRequestJson(id, method, params, this.sessionId);
+    nextId += 1;
+    const id = nextId;
+    const payload = buildCdpRequestJson(id, method, params, sessionId);
 
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`${method}: timeout`));
+        pending.delete(id);
+        reject(new CdpError("timeout", `${method}: timeout`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer, method });
+      pending.set(id, { resolve, reject, timer, method });
       try {
-        this.ws.send(payload);
+        ws.send(payload);
       } catch (err: unknown) {
-        this.pending.delete(id);
+        pending.delete(id);
         clearTimeout(timer);
-        reject(err instanceof Error ? err : new Error(String(err)));
+        reject(err instanceof Error ? err : new CdpError("ws_error", String(err)));
       }
     });
-  }
+  };
 
-  async runFunction(fnDeclaration: string, args: unknown[], timeoutMs = 10000): Promise<unknown> {
-    const evalRes = await this.call("Runtime.evaluate", { expression: "globalThis" }, timeoutMs);
-    const evalInner = evalRes["result"] as Record<string, unknown> | undefined;
-    const objectId = evalInner && typeof evalInner["objectId"] === "string" ? evalInner["objectId"] : "";
+  const runFunction = async (
+    fnDeclaration: string,
+    args: unknown[],
+    timeoutMs = 10000,
+  ): Promise<unknown> => {
+    const evalRes = await call("Runtime.evaluate", { expression: "globalThis" }, timeoutMs);
+    const objectId = extractEvalObjectId(evalRes);
     if (objectId.length === 0) {
-      throw new Error("Runtime.evaluate did not return objectId");
+      throw new CdpError("missing_object_id", "Runtime.evaluate did not return objectId");
     }
 
-    const argList: Array<Record<string, unknown>> = [];
-    for (let i = 0; i < args.length; i++) {
-      argList.push({ value: args[i] });
-    }
-    const reply = await this.call(
+    const reply = await call(
       "Runtime.callFunctionOn",
-      {
-        objectId,
-        functionDeclaration: fnDeclaration,
-        awaitPromise: true,
-        returnByValue: true,
-        arguments: argList,
-      },
+      buildCallFunctionParams(objectId, fnDeclaration, args),
       timeoutMs,
     );
-    if (reply["exceptionDetails"] !== undefined) {
-      throw new Error("extension script failed");
+    const extracted = extractCallFunctionValue(reply);
+    if (!extracted.ok) {
+      throw new CdpError("script_failed", "extension script failed");
     }
-    const inner = reply["result"] as Record<string, unknown> | undefined;
-    return inner ? inner["value"] : undefined;
-  }
+    return extracted.value;
+  };
 
-  close(): void {
-    this.closed = true;
-    try {
-      this.ws.close();
-    } catch {
-      // ignore
-    }
-  }
+  return {
+    setSession: (next: string | null): void => {
+      sessionId = next;
+    },
+    getSession: (): string | null => sessionId,
+    call,
+    runFunction,
+    close: (): void => {
+      closed = true;
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    },
+  };
 }

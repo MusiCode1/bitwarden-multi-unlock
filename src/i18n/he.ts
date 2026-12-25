@@ -1,4 +1,4 @@
-import type { TranslationBundle } from "./types.ts";
+import type { TranslationBundle } from "../contract/index.ts";
 
 export const HE_BUNDLE: TranslationBundle = {
   locale: "he",
@@ -40,10 +40,11 @@ export const HE_BUNDLE: TranslationBundle = {
       "# true: גם תוספי הדפדפן נפתחים וננעלים יחד עם האפליקציה. false: מכבה את זה.",
     browserPorts:
       "# פורטי ניפוי מקומיים של דפדפנים (אופציונלי). רשימה ריקה [] או השמטה מפעילות זיהוי אוטומטי.",
+    appPath:
+      "# נתיב מפורש לאפליקציית Bitwarden Desktop או לקובץ AppImage (אופציונלי). השאר מושמט לזיהוי אוטומטי.",
   },
   messages: {
-    subtitleNoConfig:
-      "יפתח את החשבון הראשי של bitwarden.com ואת שאר החשבונות שיש להם סיסמה שמורה.",
+    subtitleNoConfig: "יפתח את החשבון הראשי של bitwarden.com ואת שאר החשבונות שיש להם סיסמה שמורה.",
     subtitlePrimaryOnly: (primary: string): string => `\u200Fחשבון ראשי: \u2066${primary}\u2069`,
     subtitleWithAlso: (primary: string, count: number): string =>
       count === 1
@@ -67,9 +68,7 @@ export const HE_BUNDLE: TranslationBundle = {
     appAlreadyRunningInfo: 'Bitwarden כבר פועל; לחיצה על "פתח כספות" תסגור ותפעיל אותו מחדש.',
     statusPending: "ממתין לפתיחה",
     statusOpenInExtension: (browsers: string[]): string =>
-      browsers.length > 0
-        ? `\u200Fפתוח בתוסף (\u2066${browsers.join(", ")}\u2069)`
-        : "פתוח בתוסף",
+      browsers.length > 0 ? `\u200Fפתוח בתוסף (\u2066${browsers.join(", ")}\u2069)` : "פתוח בתוסף",
     statusOpen: "פתוח",
     statusNoItem: "לא נמצאה סיסמה בכספת האישית",
     statusWrongPassword: "הסיסמה השמורה לא התאימה",

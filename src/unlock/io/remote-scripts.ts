@@ -1,9 +1,7 @@
-export const BITWARDEN_FLATPAK_APP = "com.bitwarden.desktop";
 export const SHARED_UNLOCK_FLAG = "innovation-sprint-shared-unlock-part-2";
-export const BITWARDEN_EXTENSION_IDS: readonly string[] = [
-  "nngceckbapebfimnlniiiahkandclblb",
-  "jbkfoedolllekgbhcbcoahefnbanhhlh",
-];
+
+export const JS_READY_USERS_COUNT =
+  "globalThis.bitwardenAutomationDriver?.get('lock')?.listUsers().then(u=>u.length)??0";
 
 /** Runs inside Bitwarden Desktop renderer. Returns statuses only, never secrets. */
 export const JS_UNLOCK = `async function (password, primaryEmail, wanted) {
@@ -107,16 +105,3 @@ export const JS_INSPECT_EXTENSION = `async function () {
   const native = await chrome.permissions.contains({ permissions: ["nativeMessaging"] });
   return { emails, unlockedEmails, native };
 }`;
-
-export function isBitwardenExtensionServiceWorker(type: string, url: string): boolean {
-  if (type !== "service_worker") {
-    return false;
-  }
-  for (let i = 0; i < BITWARDEN_EXTENSION_IDS.length; i++) {
-    const id = BITWARDEN_EXTENSION_IDS[i];
-    if (id && url.startsWith(`chrome-extension://${id}/`)) {
-      return true;
-    }
-  }
-  return false;
-}

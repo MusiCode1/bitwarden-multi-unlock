@@ -1,11 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  ConfigParseError,
-  parseConfigToml,
-  parsePortsInput,
-  serializeConfigToml,
-} from "../src/config/core/toml.ts";
+import { parseConfigToml, parsePortsInput, serializeConfigToml } from "../src/config/core/toml.ts";
+import { ConfigParseError } from "../src/contract/index.ts";
 import { EN_BUNDLE } from "../src/i18n/en.ts";
 
 test("parses standard config.toml format verbatim", () => {
@@ -23,6 +19,7 @@ browser_ports = [9222, 9223]
     alsoOpen: ["work@example.com", "family@example.com"],
     browserExtensions: true,
     browserPorts: [9222, 9223],
+    appPath: undefined,
   });
 });
 
@@ -42,6 +39,7 @@ browser_ports = []
     alsoOpen: ["c@d.com", "e@f.com"],
     browserExtensions: false,
     browserPorts: [],
+    appPath: undefined,
   });
 });
 
@@ -70,6 +68,7 @@ test("round-trips serializeConfigToml -> parseConfigToml", () => {
     alsoOpen: ["work@example.com", "family@example.com"],
     browserExtensions: true,
     browserPorts: [9222, 9223],
+    appPath: "/opt/Bitwarden/bitwarden",
   };
   const serialized = serializeConfigToml(original, EN_BUNDLE.tomlComments);
   const reparsed = parseConfigToml(serialized);

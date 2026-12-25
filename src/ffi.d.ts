@@ -1,5 +1,5 @@
 declare function bwHarden(): number;
-declare function bwSpawnApp(extraArgsNulSeparated: string): number;
+declare function bwSpawnApp(packedArgvNulSeparated: string): number;
 declare function bwChanSend(data: Uint8Array): number;
 declare function bwChanRecv(out: Uint8Array): number;
 declare function bwAppAlive(): number;

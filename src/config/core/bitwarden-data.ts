@@ -1,7 +1,4 @@
-export interface DiscoveredAccount {
-  email: string;
-  name: string;
-}
+import type { DiscoveredAccount } from "../../contract/index.ts";
 
 /**
  * Extracts only non-secret account metadata (email and display name) from

@@ -1,16 +1,24 @@
 {
   "name": "bitwarden-unlock-both",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test test/*.test.ts",
+    "prepare": "git config core.hooksPath .githooks || true",
+    "lint": "biome check --error-on-warnings src test biome.json package.json tsconfig.json .dependency-cruiser.cjs ffi.linux.json ffi.darwin.json",
+    "lint:fix": "biome check --write src test biome.json package.json tsconfig.json .dependency-cruiser.cjs ffi.linux.json ffi.darwin.json",
     "typecheck": "tsc --noEmit",
-    "coverage": "scriptc coverage src/main.ts --ffi ffi.json --fail-on=blockers",
+    "arch": "depcruise --config .dependency-cruiser.cjs src",
+    "test": "node --test test/*.test.ts",
+    "check": "npm run lint && npm run typecheck && npm run arch && npm test",
+    "coverage": "scriptc coverage src/main.ts --ffi ffi.linux.json --fail-on=blockers",
+    "coverage:macos": "scriptc coverage src/main.ts --ffi ffi.darwin.json --fail-on=blockers",
     "build": "./build.sh"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.0.0",
     "@types/node": "^24.0.0",
+    "dependency-cruiser": "^16.10.4",
     "scriptc": "0.6.0",
     "typescript": "^5.8.0"
   }

@@ -1,55 +1,49 @@
 /// <reference path="./ffi.d.ts" />
+import { createFfiPipeTransport, createPipeCdpClient, createSystemCdpClock } from "./cdp/index.ts";
 import {
-  type UnlockConfig,
-  defaultConfigPath,
-  formatDisplayPath,
-  loadConfigFile,
+  createConfigStore,
+  createNodeConfigFsPort,
+  emptyUnlockConfig,
   parsePortsInput,
-  readDiscoveredBitwardenAccounts,
-  saveConfigFile,
 } from "./config/index.ts";
-import { type TranslationBundle, detectLocale, getTranslations } from "./i18n/index.ts";
+import type { UiEvent, UnlockConfig } from "./contract/index.ts";
+import { detectLocale, getTranslations } from "./i18n/index.ts";
 import {
-  QtUi,
-  type UiEvent,
-  buildIdleBanner,
-  buildIdleRows,
-  buildResultRows,
-  buildSettingsBrowserLines,
-  buildSettingsPayload,
-  buildSubtitle,
+  buildInitialIdlePatch,
+  buildProgressPatch,
+  createInitialAppState,
+  createNativeUi,
+  decideBrowserRefresh,
+  decideCountdownTick,
+  decideExitCode,
+  decideSaveConfigFailure,
+  decideSaveConfigSuccess,
+  decideSaveConfigValidation,
+  decideStartUnlock,
+  decideStayOpen,
+  decideUnlockException,
+  decideUnlockResult,
   formatConfigError,
   parseCliArgs,
 } from "./ui/index.ts";
 import {
-  BitwardenSession,
-  type BrowserPortScan,
-  type ProgressStep,
   configuredTargetEmails,
-  discoverLocalBrowserPorts,
+  createBitwardenSession,
+  createBrowserSync,
+  createDefaultBrowserCdpPort,
+  createLinuxBrowserDiscovery,
+  createLinuxDesktopApp,
+  createMacosBrowserDiscovery,
+  createMacosDesktopApp,
   evaluateBrowserProblems,
-  inspectBrowsers,
-  isBitwardenFlatpakRunning,
   resolveTargetPorts,
   shouldAutoClose,
 } from "./unlock/index.ts";
 
-function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function stepLabel(step: ProgressStep, t: TranslationBundle): string {
-  if (step === "stopping") return t.messages.stepStopping;
-  if (step === "starting") return t.messages.stepStarting;
-  if (step === "attaching") return t.messages.stepAttaching;
-  if (step === "sync-extensions") return t.messages.stepSyncExtensions;
-  return t.messages.stepUnlocking;
-}
-
 async function main(): Promise<void> {
   const cli = parseCliArgs(process.argv);
 
-  // Clean holder mode: never initializes Qt6, holds socketpair until Bitwarden exits.
+  // Clean holder mode: never initializes GUI, holds socketpair until Bitwarden exits.
   if (cli.mode === "hold") {
     bwHoldForever(cli.holdRxFd, cli.holdTxFd);
     return;
@@ -60,27 +54,28 @@ async function main(): Promise<void> {
   const envLang = process.env["LC_ALL"] ?? process.env["LC_MESSAGES"] ?? process.env["LANG"];
   const t = getTranslations(detectLocale(cli.lang, envLang));
 
-  const configPath = cli.configPath ?? defaultConfigPath();
-  let config: UnlockConfig = {
-    primary: undefined,
-    alsoOpen: undefined,
-    browserExtensions: undefined,
-    browserPorts: undefined,
-  };
+  const clock = createSystemCdpClock();
+  const configStore = createConfigStore(createNodeConfigFsPort());
+  const isMac = process.platform === "darwin";
+  const desktopApp = isMac ? createMacosDesktopApp(clock) : createLinuxDesktopApp(clock);
+  const browserDiscovery = isMac ? createMacosBrowserDiscovery() : createLinuxBrowserDiscovery();
+  const browserSync = createBrowserSync(createDefaultBrowserCdpPort());
+
+  const configPath = cli.configPath ?? configStore.defaultConfigPath();
+  let initialConfig: UnlockConfig = emptyUnlockConfig();
   let configError = "";
   try {
-    config = loadConfigFile(configPath);
+    initialConfig = configStore.loadConfig(configPath);
   } catch (err: unknown) {
     configError = `${t.messages.configErrorPrefix} ${formatConfigError(err, t)}`;
   }
 
-  const discovered = readDiscoveredBitwardenAccounts();
-  const ui = new QtUi();
+  const resolvedInstall = desktopApp.resolveInstall(cli.appPath ?? initialConfig.appPath);
+  const discovered = configStore.readDiscoveredAccounts(resolvedInstall?.dataJsonPath);
+  const ui = createNativeUi();
   ui.init(cli.mode === "settings", t);
 
-  let latestScans: BrowserPortScan[] = [];
   const pendingEvents: UiEvent[] = [];
-
   const pumpAndBuffer = (): void => {
     while (ui.isOpen()) {
       const ev = ui.pump();
@@ -90,201 +85,108 @@ async function main(): Promise<void> {
     }
   };
 
-  const session = new BitwardenSession(cli.appArgs, pumpAndBuffer);
+  const pipeTransport = createFfiPipeTransport();
+  const session = createBitwardenSession({
+    desktopApp,
+    browserDiscovery,
+    browserSync,
+    createPipeChannel: () =>
+      createPipeCdpClient({ transport: pipeTransport, clock, onTick: pumpAndBuffer }),
+    clock,
+    extraArgs: cli.appArgs,
+    onTick: pumpAndBuffer,
+  });
 
-  const renderIdle = (): void => {
-    const banner = buildIdleBanner(configError, isBitwardenFlatpakRunning(), t);
-    ui.setState({
-      subtitle: buildSubtitle(config, t),
-      busy: false,
-      doneMode: false,
-      bannerText: banner.text,
-      bannerKind: banner.kind,
-      countdownText: "",
-      rows: buildIdleRows(config, latestScans, t),
-      settings: buildSettingsPayload(config, discovered),
-      browsers: buildSettingsBrowserLines(latestScans, t),
-      configPath: t.messages.configPathPrefix(formatDisplayPath(configPath)),
-    });
-  };
-
-  renderIdle();
-
-  let autoCloseAtMs: number | null = null;
-  let lastCountdownSecs = -1;
-  let completedSuccessfully = false;
-  let busyUnlock = false;
+  let state = createInitialAppState(initialConfig, configError, discovered);
+  ui.setState(
+    buildInitialIdlePatch(
+      state,
+      desktopApp.isRunning(resolvedInstall),
+      configStore.formatDisplayPath(configPath),
+      t,
+    ),
+  );
 
   const refreshBrowsers = async (): Promise<void> => {
-    const resolved = resolveTargetPorts(config.browserPorts, discoverLocalBrowserPorts());
-    latestScans = await inspectBrowsers(resolved.ports, pumpAndBuffer);
-    if (!busyUnlock && !completedSuccessfully) {
-      ui.setState({
-        browsers: buildSettingsBrowserLines(latestScans, t),
-        rows: buildIdleRows(config, latestScans, t),
-      });
-    } else {
-      ui.setState({
-        browsers: buildSettingsBrowserLines(latestScans, t),
-      });
-    }
+    const resolved = resolveTargetPorts(
+      state.config.browserPorts,
+      browserDiscovery.discoverPorts(),
+    );
+    const scans = await browserSync.inspect(resolved.ports, pumpAndBuffer);
+    const update = decideBrowserRefresh(state, scans, t);
+    state = update.nextState;
+    ui.setState(update.patch);
   };
 
-  // Non-blocking initial browser probe so the user sees live browser/extension status right away.
   await refreshBrowsers();
 
-  const handleUnlock = async (): Promise<void> => {
-    if (busyUnlock || completedSuccessfully) {
+  const executeUnlock = async (): Promise<void> => {
+    const start = decideStartUnlock(state, ui.takePassword(), t);
+    if (start.kind === "ignore") return;
+    if (start.kind === "reject") {
+      state = start.nextState;
+      ui.setState(start.patch);
       return;
     }
-    autoCloseAtMs = null;
-    const pw = ui.takePassword();
-    if (!pw.ok) {
-      ui.setState({
-        bannerText: pw.tooLong ? t.messages.passwordTooLongError : t.messages.emptyPasswordError,
-        bannerKind: "error",
-        focusPassword: true,
-      });
-      return;
-    }
-    if (pw.value.length === 0) {
-      ui.setState({
-        bannerText: t.messages.emptyPasswordError,
-        bannerKind: "error",
-        focusPassword: true,
-      });
-      return;
-    }
-
-    busyUnlock = true;
-    ui.setState({
-      busy: true,
-      bannerText: "",
-      countdownText: "",
-      rows: [{ icon: "⏳", kind: "idle", title: t.messages.stepStarting, detail: "" }],
-    });
+    state = start.nextState;
+    ui.setState(start.patch);
 
     try {
-      const res = await session.unlockWithPassword(pw.value, config, (step) => {
-        ui.setState({
-          rows: [{ icon: "⏳", kind: "idle", title: stepLabel(step, t), detail: "" }],
-        });
-      });
-
-      if (res.kind === "primary-failed") {
-        busyUnlock = false;
-        ui.setState({
-          busy: false,
-          doneMode: false,
-          bannerText: t.messages.wrongPrimaryPassword,
-          bannerKind: "error",
-          clearPassword: true,
-          focusPassword: true,
-          rows: buildIdleRows(config, latestScans, t),
-        });
-        return;
-      }
-
-      if (res.kind === "no-primary") {
-        busyUnlock = false;
-        ui.setState({
-          busy: false,
-          doneMode: true,
-          bannerText: t.messages.noPrimaryAccount,
-          bannerKind: "error",
-          rows: [],
-        });
-        return;
-      }
-
-      const scans =
-        config.browserExtensions !== undefined ? session.getLastBrowserScans() : latestScans;
-      latestScans = scans;
-      const targets = configuredTargetEmails(config);
-      const problems = evaluateBrowserProblems(
-        scans,
-        targets,
-        config.browserExtensions === true,
+      const res = await session.unlockWithPassword(
+        start.password,
+        state.config,
+        cli.appPath,
+        (step) => {
+          ui.setState(buildProgressPatch(step, t));
+        },
       );
-      const allOk = shouldAutoClose(res.accounts, problems);
-      completedSuccessfully = allOk;
-      busyUnlock = false;
-
-      ui.setState({
-        busy: false,
-        doneMode: true,
-        bannerText: allOk ? t.messages.allOpenSuccess : t.messages.partialUnlockWarning,
-        bannerKind: allOk ? "ok" : "warn",
-        rows: buildResultRows(res.accounts, problems, t),
-        browsers: buildSettingsBrowserLines(scans, t),
-        countdownText: allOk ? t.messages.countdownSeconds(2) : "",
-      });
-
-      if (allOk) {
-        autoCloseAtMs = Date.now() + 2000;
-        lastCountdownSecs = 2;
-      }
+      const scans =
+        state.config.browserExtensions !== undefined
+          ? session.getLastBrowserScans()
+          : state.latestScans;
+      const problems =
+        res.kind === "accounts"
+          ? evaluateBrowserProblems(
+              scans,
+              configuredTargetEmails(state.config),
+              state.config.browserExtensions === true,
+            )
+          : [];
+      const allOk = res.kind === "accounts" && shouldAutoClose(res.accounts, problems);
+      const outcome = decideUnlockResult(state, res, scans, problems, allOk, clock.now(), t);
+      state = outcome.nextState;
+      ui.setState(outcome.patch);
     } catch (err: unknown) {
-      busyUnlock = false;
       const detail = err instanceof Error ? err.message : String(err);
-      ui.setState({
-        busy: false,
-        doneMode: false,
-        bannerText: `${t.messages.unlockFailedPrefix} ${detail}`,
-        bannerKind: "error",
-        focusPassword: true,
-        rows: buildIdleRows(config, latestScans, t),
-      });
+      const failed = decideUnlockException(state, detail, t);
+      state = failed.nextState;
+      ui.setState(failed.patch);
     }
   };
 
-  const handleSaveConfig = async (
+  const executeSaveConfig = async (
     ev: Extract<UiEvent, { type: "save_config" }>,
   ): Promise<void> => {
-    autoCloseAtMs = null;
-    const primary = ev.primary.trim();
-    if (primary.length === 0) {
-      ui.setState({
-        saveFeedback: t.messages.settingsPrimaryRequired,
-        saveFeedbackKind: "error",
-        countdownText: "",
-      });
+    const validation = decideSaveConfigValidation(
+      state,
+      ev,
+      parsePortsInput(ev.browserPortsText),
+      t,
+    );
+    state = validation.nextState;
+    if (!validation.ok) {
+      ui.setState(validation.patch);
       return;
     }
-    const parsedPorts = parsePortsInput(ev.browserPortsText);
-    if (!parsedPorts.ok) {
-      ui.setState({
-        saveFeedback: t.messages.invalidPortValue(parsedPorts.badToken),
-        saveFeedbackKind: "error",
-        countdownText: "",
-      });
-      return;
-    }
-
-    const nextConfig: UnlockConfig = {
-      primary,
-      alsoOpen: ev.alsoOpen.filter((e) => e.toLowerCase() !== primary.toLowerCase()),
-      browserExtensions: ev.browserExtensions,
-      browserPorts: parsedPorts.ports.length > 0 ? parsedPorts.ports : undefined,
-    };
-
     try {
-      saveConfigFile(configPath, nextConfig, t.tomlComments);
-      config = nextConfig;
-      configError = "";
-      ui.setState({
-        subtitle: buildSubtitle(config, t),
-        saveFeedback: t.messages.settingsSaved,
-        saveFeedbackKind: "ok",
-        countdownText: "",
-      });
+      configStore.saveConfig(configPath, validation.nextConfig, t.tomlComments);
+      const saved = decideSaveConfigSuccess(state, validation.nextConfig, t);
+      state = saved.nextState;
+      ui.setState(saved.patch);
       await refreshBrowsers();
     } catch (err: unknown) {
       const detail = err instanceof Error ? err.message : String(err);
-      ui.setState({
-        saveFeedback: t.messages.settingsSaveFailed(detail),
-        saveFeedbackKind: "error",
-      });
+      ui.setState(decideSaveConfigFailure(detail, t));
     }
   };
 
@@ -299,8 +201,9 @@ async function main(): Promise<void> {
         break;
       }
       if (ev.type === "stay_open") {
-        autoCloseAtMs = null;
-        ui.setState({ countdownText: "" });
+        const kept = decideStayOpen(state);
+        state = kept.nextState;
+        ui.setState(kept.patch);
         continue;
       }
       if (ev.type === "refresh_browsers") {
@@ -308,30 +211,28 @@ async function main(): Promise<void> {
         continue;
       }
       if (ev.type === "save_config") {
-        await handleSaveConfig(ev);
+        await executeSaveConfig(ev);
         continue;
       }
       if (ev.type === "unlock") {
-        await handleUnlock();
-        continue;
-      }
-    }
-
-    if (autoCloseAtMs !== null && ui.isOpen()) {
-      const remainingMs = autoCloseAtMs - Date.now();
-      if (remainingMs <= 0) {
-        ui.close();
-        break;
-      }
-      const secs = Math.max(1, Math.ceil(remainingMs / 1000));
-      if (secs !== lastCountdownSecs) {
-        lastCountdownSecs = secs;
-        ui.setState({ countdownText: t.messages.countdownSeconds(secs) });
+        await executeUnlock();
       }
     }
 
     if (ui.isOpen()) {
-      await sleepMs(16);
+      const tick = decideCountdownTick(state, clock.now(), t);
+      if (tick.action === "close") {
+        ui.close();
+        break;
+      }
+      if (tick.action === "update") {
+        state = tick.nextState;
+        ui.setState(tick.patch);
+      }
+    }
+
+    if (ui.isOpen()) {
+      await clock.sleep(16);
     }
   }
 
@@ -339,10 +240,10 @@ async function main(): Promise<void> {
 
   if (session.hasLiveApp()) {
     await session.detachBeforeHandOver();
-    bwHandOver();
+    desktopApp.handOver();
     process.exit(1);
   }
-  process.exit(completedSuccessfully || cli.mode === "settings" ? 0 : 1);
+  process.exit(decideExitCode(state.completedSuccessfully, cli.mode));
 }
 
 main().catch((err: unknown) => {

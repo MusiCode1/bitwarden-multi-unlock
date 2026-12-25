@@ -1,64 +1,55 @@
-import type { DiscoveredAccount } from "../../config/core/bitwarden-data.ts";
-import { ConfigParseError, type UnlockConfig } from "../../config/core/toml.ts";
-import type { TranslationBundle } from "../../i18n/types.ts";
 import {
   type AccountUnlockEntry,
   type AccountUnlockStatus,
   type BrowserPortScan,
   type BrowserProblem,
-  collectUnlockedExtensionBrowsers,
-  normalizeEmail,
-} from "../../unlock/core/evaluation.ts";
+  type CliArgs,
+  ConfigParseError,
+  type DiscoveredAccount,
+  type ProgressStep,
+  type TranslationBundle,
+  type UiBrowserLine,
+  type UiSettingsPayload,
+  type UiStatusRow,
+  type UnlockConfig,
+} from "../../contract/index.ts";
 
-export interface CliArgs {
-  mode: "normal" | "settings" | "hold";
-  configPath?: string;
-  lang?: string;
-  holdRxFd: number;
-  holdTxFd: number;
-  appArgs: string[];
+function normalizeEmailKey(email: string): string {
+  return email.trim().toLowerCase();
 }
 
-export interface UiStatusRow {
-  icon: string;
-  kind: "idle" | "ok" | "warn" | "error";
-  title: string;
-  detail: string;
-}
-
-export interface UiBrowserLine {
-  kind: "normal" | "warn" | "muted";
-  text: string;
-}
-
-export interface UiSettingsPayload {
-  discoveredAccounts: Array<{ email: string; name: string }>;
-  primary: string;
-  alsoOpen: string[];
-  browserExtensions: boolean;
-  browserPortsText: string;
-}
-
-export interface UiStatePatch {
-  subtitle?: string;
-  busy?: boolean;
-  doneMode?: boolean;
-  focusPassword?: boolean;
-  clearPassword?: boolean;
-  bannerText?: string;
-  bannerKind?: "ok" | "info" | "warn" | "error";
-  countdownText?: string;
-  rows?: UiStatusRow[];
-  settings?: UiSettingsPayload;
-  browsers?: UiBrowserLine[];
-  saveFeedback?: string;
-  saveFeedbackKind?: "ok" | "error" | "";
-  configPath?: string;
+function mapUnlockedExtensionBrowsers(scans: BrowserPortScan[]): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  for (let i = 0; i < scans.length; i++) {
+    const scan = scans[i];
+    if (!scan?.running || scan.error !== undefined) continue;
+    for (let j = 0; j < scan.profiles.length; j++) {
+      const prof = scan.profiles[j];
+      if (!prof) continue;
+      for (let k = 0; k < prof.unlockedEmails.length; k++) {
+        const email = prof.unlockedEmails[k];
+        if (!email) continue;
+        const norm = normalizeEmailKey(email);
+        let list = map.get(norm);
+        if (!list) {
+          list = [];
+          map.set(norm, list);
+        }
+        if (prof.browserName.length > 0 && !list.includes(prof.browserName)) {
+          list.push(prof.browserName);
+        }
+      }
+    }
+  }
+  return map;
 }
 
 export function parseCliArgs(argv: string[]): CliArgs {
   const result: CliArgs = {
     mode: "normal",
+    configPath: undefined,
+    appPath: undefined,
+    lang: undefined,
     holdRxFd: -1,
     holdTxFd: -1,
     appArgs: [],
@@ -99,6 +90,15 @@ export function parseCliArgs(argv: string[]): CliArgs {
       result.configPath = arg.slice("--config=".length);
       continue;
     }
+    if (arg === "--app" && i + 1 < argv.length) {
+      result.appPath = argv[i + 1];
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--app=")) {
+      result.appPath = arg.slice("--app=".length);
+      continue;
+    }
     if (arg === "--lang" && i + 1 < argv.length) {
       result.lang = argv[i + 1];
       i += 1;
@@ -111,6 +111,14 @@ export function parseCliArgs(argv: string[]): CliArgs {
     result.appArgs.push(arg);
   }
   return result;
+}
+
+export function stepLabel(step: ProgressStep, t: TranslationBundle): string {
+  if (step === "stopping") return t.messages.stepStopping;
+  if (step === "starting") return t.messages.stepStarting;
+  if (step === "attaching") return t.messages.stepAttaching;
+  if (step === "sync-extensions") return t.messages.stepSyncExtensions;
+  return t.messages.stepUnlocking;
 }
 
 export function formatConfigError(err: unknown, t: TranslationBundle): string {
@@ -159,10 +167,10 @@ export function buildIdleRows(
   t: TranslationBundle,
 ): UiStatusRow[] {
   const rows: UiStatusRow[] = [];
-  const unlockedInExt = collectUnlockedExtensionBrowsers(scans);
+  const unlockedInExt = mapUnlockedExtensionBrowsers(scans);
 
   const pushAccountRow = (email: string): void => {
-    const browsers = unlockedInExt.get(normalizeEmail(email));
+    const browsers = unlockedInExt.get(normalizeEmailKey(email));
     if (browsers !== undefined) {
       rows.push({
         icon: "✓",
@@ -193,7 +201,7 @@ export function buildIdleRows(
   if (config.browserExtensions !== false) {
     for (let i = 0; i < scans.length; i++) {
       const scan = scans[i];
-      if (!scan || !scan.running) continue;
+      if (!scan?.running) continue;
       if (scan.error !== undefined) {
         rows.push({
           icon: "⚠",
